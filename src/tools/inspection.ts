@@ -17,6 +17,50 @@ export const INSPECT_PATH = "/v1/urlInspection/index:inspect";
 export const BATCH_CONCURRENCY = 3;
 export const BATCH_MAX = 20;
 
+/**
+ * Search Console's "Request indexing" button has no API: URL Inspection is
+ * read-only, and the Indexing API is limited to JobPosting and BroadcastEvent
+ * pages. Without saying so, an agent hunts for a tool that does not exist, or
+ * concludes nothing can be done. So every non-PASS result names the routes that
+ * do exist — worded for this install, since a read-only one has no sitemap tool.
+ */
+export const requestIndexingNote = (allowWrites: boolean): string =>
+  "No API can request indexing: Search Console's Request indexing button has no API equivalent. " +
+  "To ask Google to recrawl, open inspection_link (that URL's inspection page in Search Console; " +
+  "if it is missing, inspect the URL there by hand) and click Request indexing. A person or a " +
+  "browser-driving tool can do it; Google caps it per property per day without publishing the " +
+  "number, so spend it on pages in `urls`, not `fix_first`. " +
+  (allowWrites
+    ? "The API-side signal is resubmitting the sitemap that lists the URL with gsc_submit_sitemap. "
+    : "The API-side signal is resubmitting the sitemap that lists the URL: ask the user to do it in " +
+      "Search Console, or to enable GSC_ALLOW_WRITES for gsc_submit_sitemap. ") +
+  "Neither guarantees indexing.";
+
+/** PASS means indexed; anything else (NEUTRAL, PARTIAL, FAIL, no verdict) may want a recrawl. */
+const needsIndexing = (r: Rec): boolean => !("error" in r) && r.verdict !== "PASS";
+
+/**
+ * What Google saw at the last crawl that a recrawl request alone will not get
+ * past — its live test refuses a noindex or blocked page. Reported, not
+ * filtered: if the page has since been fixed, requesting indexing is exactly
+ * the right next step.
+ */
+export const indexingBlocker = (r: Rec): string | undefined => {
+  const state = typeof r.indexing_state === "string" ? r.indexing_state : "";
+  if (state.startsWith("BLOCKED_")) return `${state} at the last crawl (noindex or robots).`;
+  if (r.robots_txt_state === "DISALLOWED") return "robots.txt disallows this URL.";
+  if (typeof r.page_fetch_state === "string" && r.page_fetch_state !== "SUCCESSFUL") {
+    return `the last fetch failed: ${r.page_fetch_state}.`;
+  }
+  if (r.canonical_mismatch === true || typeof r.canonical_note === "string") {
+    return "Google chose a different URL as canonical, so it indexes that one instead.";
+  }
+  return undefined;
+};
+
+const FIX_FIRST =
+  "Fix it first if it still holds, then request indexing; if it is already fixed, request now.";
+
 const urlArg = z
   .string()
   .regex(/^https?:\/\/\S+$/, "A full http(s) URL, e.g. https://www.example.com/page.")
@@ -94,8 +138,12 @@ const stopReason = (err: unknown, networkFailures: number): string | undefined =
 export const registerInspectionTools = (
   server: McpServer,
   client: GscClient,
-  _ctx: ToolContext,
+  ctx: ToolContext,
 ): void => {
+  const note = requestIndexingNote(ctx.allowWrites);
+  const sitemapRoute = ctx.allowWrites
+    ? "resubmitting the sitemap with gsc_submit_sitemap"
+    : "a sitemap resubmission, which needs GSC_ALLOW_WRITES or the user";
   server.registerTool(
     "gsc_inspect_url",
     {
@@ -106,6 +154,11 @@ export const registerInspectionTools = (
         "and noindex state, last crawl and fetch result, the canonical Google chose versus the one " +
         "the page declares (`canonical_mismatch` is true when they differ), sitemaps and referring " +
         "URLs it knows, and a rich-results summary. This is Google's indexed view, not a live test. " +
+        "It cannot request indexing, and no tool can: the web UI's Request indexing button has no " +
+        "API. A result that is not PASS carries `request_indexing` with the routes that exist " +
+        `(the button on \`inspection_link\`, or ${sitemapRoute}), and \`fix_first\` when the last ` +
+        "crawl saw a noindex, robots block, failed fetch or other canonical that a request alone " +
+        "will not get past. " +
         "QUOTA: 2,000 inspections per day and 600 per minute per property; for several URLs use " +
         "gsc_inspect_urls.",
       inputSchema: z.object({ site: siteArg, url: urlArg, language_code: languageArg }),
@@ -114,7 +167,16 @@ export const registerInspectionTools = (
     async ({ site, url, language_code }) =>
       scopedToSite(client, site, async (resolved) => {
         assertInProperty(url, resolved);
-        return { inspection: await inspect(client, resolved.siteUrl, url, language_code) };
+        const inspection = await inspect(client, resolved.siteUrl, url, language_code);
+        if (!needsIndexing(inspection)) return { inspection };
+        const blocker = indexingBlocker(inspection);
+        return {
+          inspection,
+          request_indexing: {
+            note,
+            ...(blocker ? { fix_first: `${blocker} ${FIX_FIRST}` } : {}),
+          },
+        };
       }),
   );
 
@@ -128,7 +190,10 @@ export const registerInspectionTools = (
         "this over calling gsc_inspect_url repeatedly — but each URL still costs one of the property's " +
         "2,000 daily inspections; `quota_used` estimates how many were spent. A URL that fails comes " +
         "back with its own `error` and `remedy` instead of failing the call; on a quota, permission " +
-        "or sign-in error the remaining URLs are skipped rather than burned.",
+        "or sign-in error the remaining URLs are skipped rather than burned. It cannot request " +
+        "indexing (no API can); when any URL is not PASS, `request_indexing` gives the routes that " +
+        "exist once for the batch, with `urls` worth a recrawl request and `fix_first` for those " +
+        "the last crawl saw blocked, failing or canonicalised elsewhere.",
       inputSchema: z.object({
         site: siteArg,
         urls: z
@@ -198,9 +263,29 @@ export const registerInspectionTools = (
           summary[key] = (summary[key] ?? 0) + 1;
         }
         const mismatches = results.filter((r) => r.canonical_mismatch === true).length;
+        // Once for the batch, not per URL: twenty copies of the note would cost more than the results.
+        const notIndexed = results.filter(needsIndexing);
+        const ready: unknown[] = [];
+        const fixFirst: { url: unknown; reason: string }[] = [];
+        for (const r of notIndexed) {
+          const blocker = indexingBlocker(r);
+          if (blocker) fixFirst.push({ url: r.url, reason: blocker });
+          else ready.push(r.url);
+        }
         return {
           quota_used: quotaUsed,
           summary: { ...summary, canonical_mismatches: mismatches },
+          ...(notIndexed.length > 0
+            ? {
+                request_indexing: {
+                  note,
+                  urls: ready,
+                  ...(fixFirst.length > 0
+                    ? { fix_first: fixFirst, fix_first_rule: FIX_FIRST }
+                    : {}),
+                },
+              }
+            : {}),
           results,
         };
       }),

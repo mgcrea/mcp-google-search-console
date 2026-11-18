@@ -46,6 +46,12 @@ when writes are off: those tools are never registered, so an agent cannot call t
   `/v1/urlInspection/`, so the Google token cannot be pointed at another API.
 - Google's **Indexing API** is deliberately not implemented: Google allows it only for
   JobPosting and BroadcastEvent pages.
+- **No tool can request indexing**, because Search Console's "Request indexing" button has no
+  API. Instead, an inspection that is not PASS carries `request_indexing`, which names the two
+  routes that exist: the button on the result's `inspection_link` (by hand, or with a
+  browser-driving tool), and resubmitting the sitemap (`gsc_submit_sitemap` with writes on).
+  `fix_first` names what the last crawl saw that a request alone will not get past: a noindex,
+  a robots block, a failed fetch, or a canonical Google moved elsewhere.
 
 ## Setup
 

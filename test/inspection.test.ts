@@ -2,7 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import { SignInRequiredError } from "#/client/errors";
 import { shapeInspection } from "#/client/shape";
-import { CLIENT_ENV, connect, googleError, jsonResponse, on, type Call } from "#test/helpers";
+import { indexingBlocker } from "#/tools/inspection";
+import {
+  CLIENT_ENV,
+  connect,
+  googleError,
+  jsonResponse,
+  on,
+  WRITE_ENV,
+  type Call,
+} from "#test/helpers";
 
 const INSPECT = "/v1/urlInspection/index:inspect";
 
@@ -102,6 +111,8 @@ describe("shapeInspection", () => {
   });
 });
 
+const neutral = () => jsonResponse(inspection({ verdict: "NEUTRAL" }));
+
 describe("gsc_inspect_url", () => {
   it("posts the URL and the resolved property, and stamps both on the answer", async () => {
     const sent: Call[] = [];
@@ -137,6 +148,122 @@ describe("gsc_inspect_url", () => {
   it("states its daily quota", async () => {
     const tool = await (await connect(CLIENT_ENV)).tool("gsc_inspect_url");
     expect(tool?.description).toContain("2,000");
+  });
+
+  // An agent once hunted for a request-indexing tool, then clicked the button in Safari.
+  it("says no tool can request indexing", async () => {
+    const h = await connect(CLIENT_ENV);
+    for (const name of ["gsc_inspect_url", "gsc_inspect_urls"]) {
+      expect((await h.tool(name))?.description).toMatch(/cannot request indexing/i);
+    }
+  });
+
+  it("adds no request_indexing hint to an indexed (PASS) page", async () => {
+    const h = await connect(CLIENT_ENV, {
+      routes: [on("POST", INSPECT, () => jsonResponse(inspection()))],
+    });
+    const res = await h.call("gsc_inspect_url", {
+      site: "sc-domain:example.com",
+      url: "https://www.example.com/a",
+    });
+    expect(res.request_indexing).toBeUndefined();
+  });
+
+  it("names the button and the sitemap route on a page that is not indexed", async () => {
+    const h = await connect(CLIENT_ENV, {
+      routes: [
+        on("POST", INSPECT, () =>
+          jsonResponse(
+            inspection({ verdict: "NEUTRAL", coverageState: "Discovered - currently not indexed" }),
+          ),
+        ),
+      ],
+    });
+    const res = await h.call("gsc_inspect_url", {
+      site: "sc-domain:example.com",
+      url: "https://www.example.com/new",
+    });
+    expect(res.isToolError).toBe(false);
+    const hint = res.request_indexing as { note: string; fix_first?: string };
+    expect(hint.note).toContain("No API can request indexing");
+    expect(hint.note).toContain("inspection_link");
+    expect(hint.fix_first).toBeUndefined();
+    expect((res.inspection as Record<string, unknown>).inspection_link).toContain(
+      "search.google.com/search-console/inspect",
+    );
+  });
+
+  // Review 2026-11-18: a read-only install has no gsc_submit_sitemap to call.
+  it("words the sitemap route for the install: the user without writes, the tool with them", async () => {
+    const args = { site: "sc-domain:example.com", url: "https://www.example.com/new" };
+    const readOnly = await connect(CLIENT_ENV, { routes: [on("POST", INSPECT, neutral)] });
+    const ro = (await readOnly.call("gsc_inspect_url", args)).request_indexing as { note: string };
+    expect(ro.note).toContain("ask the user");
+    expect(ro.note).toContain("GSC_ALLOW_WRITES");
+    expect((await readOnly.tool("gsc_inspect_url"))?.description).toContain("GSC_ALLOW_WRITES");
+
+    const writes = await connect(WRITE_ENV, { routes: [on("POST", INSPECT, neutral)] });
+    const rw = (await writes.call("gsc_inspect_url", args)).request_indexing as { note: string };
+    expect(rw.note).toContain("with gsc_submit_sitemap");
+    expect(rw.note).not.toContain("ask the user");
+  });
+
+  it("gives the hint to a result with no verdict (VERDICT_UNSPECIFIED is dropped)", async () => {
+    const h = await connect(CLIENT_ENV, {
+      routes: [
+        on("POST", INSPECT, () =>
+          jsonResponse(inspection({ verdict: "VERDICT_UNSPECIFIED", coverageState: undefined })),
+        ),
+      ],
+    });
+    const res = await h.call("gsc_inspect_url", {
+      site: "sc-domain:example.com",
+      url: "https://www.example.com/unknown",
+    });
+    expect((res.inspection as Record<string, unknown>).verdict).toBeUndefined();
+    expect(res.request_indexing).toBeDefined();
+  });
+
+  it("says what to fix first when the last crawl saw a noindex", async () => {
+    const h = await connect(CLIENT_ENV, {
+      routes: [
+        on("POST", INSPECT, () =>
+          jsonResponse(inspection({ verdict: "NEUTRAL", indexingState: "BLOCKED_BY_META_TAG" })),
+        ),
+      ],
+    });
+    const res = await h.call("gsc_inspect_url", {
+      site: "sc-domain:example.com",
+      url: "https://www.example.com/a",
+    });
+    const hint = res.request_indexing as { fix_first?: string };
+    expect(hint.fix_first).toContain("BLOCKED_BY_META_TAG");
+    expect(hint.fix_first).toContain("already fixed");
+  });
+});
+
+describe("indexingBlocker", () => {
+  it.each([
+    [{ indexing_state: "BLOCKED_BY_ROBOTS_TXT" }, "BLOCKED_BY_ROBOTS_TXT"],
+    [{ indexing_state: "BLOCKED_BY_HTTP_HEADER" }, "noindex"],
+    [{ robots_txt_state: "DISALLOWED" }, "robots.txt"],
+    [{ page_fetch_state: "NOT_FOUND" }, "NOT_FOUND"],
+    [{ canonical_mismatch: true }, "canonical"],
+    [{ canonical_note: "No canonical declared; ..." }, "canonical"],
+  ])("names %j", (r, expected) => {
+    expect(indexingBlocker(r)).toContain(expected);
+  });
+
+  it("finds nothing on a page Google may simply not have reached yet", () => {
+    expect(
+      indexingBlocker({
+        indexing_state: "INDEXING_ALLOWED",
+        robots_txt_state: "ALLOWED",
+        page_fetch_state: "SUCCESSFUL",
+        canonical_mismatch: false,
+      }),
+    ).toBeUndefined();
+    expect(indexingBlocker({})).toBeUndefined();
   });
 });
 
@@ -179,6 +306,55 @@ describe("gsc_inspect_urls", () => {
     expect(results[3]?.canonical_mismatch).toBe(false);
     expect(res.quota_used).toBe(3);
     expect(res.summary).toEqual({ pass: 2, error: 2, canonical_mismatches: 0 });
+    expect(res.request_indexing).toBeUndefined();
+  });
+
+  it("lists the inspected URLs that are not PASS once, with one note for the batch", async () => {
+    const h = await connect(CLIENT_ENV, {
+      routes: [
+        on("POST", INSPECT, (c) => {
+          const url = (c.body as { inspectionUrl: string }).inspectionUrl;
+          if (url.endsWith("/broken")) return googleError(400, "invalidArgument", "bad url");
+          return jsonResponse(
+            inspection(
+              url.endsWith("/a")
+                ? {}
+                : url.endsWith("/b")
+                  ? { verdict: "FAIL" }
+                  : url.endsWith("/gone")
+                    ? { verdict: "FAIL", pageFetchState: "NOT_FOUND" }
+                    : { verdict: "NEUTRAL" },
+            ),
+          );
+        }),
+      ],
+    });
+    const res = await h.call("gsc_inspect_urls", {
+      site: "sc-domain:example.com",
+      urls: [
+        "https://www.example.com/a",
+        "https://www.example.com/b",
+        "https://www.example.com/c",
+        "https://www.example.com/gone",
+        "https://www.example.com/broken",
+        "https://elsewhere.org/x",
+      ],
+    });
+    const hint = res.request_indexing as {
+      note: string;
+      urls: string[];
+      fix_first?: { url: string; reason: string }[];
+      fix_first_rule?: string;
+    };
+    // Errors, out-of-property and skipped results say nothing about the page itself.
+    expect(hint.urls).toEqual(["https://www.example.com/b", "https://www.example.com/c"]);
+    expect(hint.fix_first).toEqual([
+      { url: "https://www.example.com/gone", reason: expect.stringContaining("NOT_FOUND") },
+    ]);
+    expect(hint.fix_first_rule).toContain("already fixed");
+    expect(hint.note).toContain("No API can request indexing");
+    const results = res.results as Record<string, unknown>[];
+    expect(results.some((r) => "request_indexing" in r)).toBe(false);
   });
 
   it("stops spending calls after a quota error", async () => {

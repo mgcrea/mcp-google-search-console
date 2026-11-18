@@ -1,6 +1,6 @@
 {
   "name": "@mgcrea/mcp-google-search-console",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Model Context Protocol server for Google Search Console: search analytics, period comparisons, URL inspection and sitemaps",
   "keywords": [
     "google-search-console",
