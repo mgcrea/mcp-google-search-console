@@ -429,3 +429,178 @@ describe("gsc_compare_periods", () => {
     expect(depth?.description).toContain("query or page");
   });
 });
+
+describe("generative AI scope", () => {
+  it("sends scope generativeAi and returns rows without position", async () => {
+    const sent: Call[] = [];
+    const h = await connect(CLIENT_ENV, {
+      routes: [
+        analyticsRoute(sent, () => [{ keys: ["/a"], clicks: 4, impressions: 80, ctr: 0.05 }], {
+          responseAggregationType: "byPage",
+        }),
+      ],
+    });
+    const res = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      dimensions: ["page"],
+      scope: "generativeAi",
+    });
+    expect(res.isToolError).toBe(false);
+    expect(sent[0]?.body).toMatchObject({ type: "web", scope: "generativeAi" });
+    expect(res.request).toMatchObject({ scope: "generativeAi" });
+    expect(res.rows).toEqual([{ page: "/a", clicks: 4, impressions: 80, ctr: 0.05 }]);
+    expect(res.notes).toBeUndefined();
+  });
+
+  it("leaves scope out of the request when not asked", async () => {
+    const sent: Call[] = [];
+    const h = await connect(CLIENT_ENV, { routes: [analyticsRoute(sent, () => [])] });
+    await h.call("gsc_query_search_analytics", { site: "example.com" });
+    expect(sent[0]?.body).not.toHaveProperty("scope");
+  });
+
+  it("says an empty answer means no generative AI impressions", async () => {
+    const h = await connect(CLIENT_ENV, { routes: [analyticsRoute([], () => [])] });
+    const res = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      scope: "generativeAi",
+    });
+    expect((res.notes as string[]).join(" ")).toContain("no generative AI impressions");
+  });
+
+  it("refuses query data, and the types without AI data, before spending quota", async () => {
+    const h = await connect(CLIENT_ENV);
+    const byQuery = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      dimensions: ["query"],
+      scope: "generativeAi",
+    });
+    expect(byQuery.isToolError).toBe(true);
+    expect(String(byQuery.error)).toContain("query");
+    const filtered = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      filters: [{ dimension: "query", expression: "shoes" }],
+      scope: "generativeAi",
+    });
+    expect(filtered.isToolError).toBe(true);
+    const image = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      type: "image",
+      scope: "generativeAi",
+    });
+    expect(image.isToolError).toBe(true);
+    expect(String(image.error)).toContain("webMultimodal");
+    expect(h.apiCalls()).toHaveLength(0);
+  });
+
+  it("allows discover and webMultimodal", async () => {
+    const sent: Call[] = [];
+    const h = await connect(CLIENT_ENV, { routes: [analyticsRoute(sent, () => [])] });
+    for (const type of ["discover", "webMultimodal"]) {
+      const res = await h.call("gsc_query_search_analytics", {
+        site: "example.com",
+        type,
+        dimensions: ["page"],
+        scope: "generativeAi",
+      });
+      expect(res.isToolError, type).toBe(false);
+    }
+    expect(sent).toHaveLength(2);
+  });
+
+  it("refuses a range ending before 2026-05-18 and notes one starting before it", async () => {
+    const sent: Call[] = [];
+    const h = await connect(CLIENT_ENV, { routes: [analyticsRoute(sent, () => [])] });
+    const before = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      start_date: "2026-04-01",
+      end_date: "2026-05-17",
+      scope: "generativeAi",
+    });
+    expect(before.isToolError).toBe(true);
+    expect(String(before.error)).toContain("2026-05-18");
+    expect(sent).toHaveLength(0);
+
+    const straddling = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      start_date: "2026-05-01",
+      end_date: "2026-05-31",
+      scope: "generativeAi",
+    });
+    expect(straddling.isToolError).toBe(false);
+    expect((straddling.notes as string[]).join(" ")).toContain("count as zero");
+
+    // The same dates are fine for overall data.
+    const overall = await h.call("gsc_query_search_analytics", {
+      site: "example.com",
+      start_date: "2026-04-01",
+      end_date: "2026-05-17",
+    });
+    expect(overall.isToolError).toBe(false);
+  });
+
+  it("compares generative AI periods, refusing position and a previous period before the data", async () => {
+    const sent: Call[] = [];
+    const h = await connect(CLIENT_ENV, {
+      routes: [
+        analyticsRoute(sent, () => [{ keys: ["/a"], clicks: 4, impressions: 80, ctr: 0.05 }]),
+      ],
+    });
+    const res = await h.call("gsc_compare_periods", {
+      site: "example.com",
+      dimension: "page",
+      scope: "generativeAi",
+    });
+    expect(res.isToolError).toBe(false);
+    expect(res.scope).toBe("generativeAi");
+    expect(sent.map((c) => (c.body as { scope?: string }).scope)).toEqual([
+      "generativeAi",
+      "generativeAi",
+    ]);
+
+    const position = await h.call("gsc_compare_periods", {
+      site: "example.com",
+      dimension: "page",
+      metric: "position",
+      scope: "generativeAi",
+    });
+    expect(position.isToolError).toBe(true);
+
+    const yoy = await h.call("gsc_compare_periods", {
+      site: "example.com",
+      dimension: "page",
+      scope: "generativeAi",
+      previous: { start_date: "2025-10-19", end_date: "2025-11-15" },
+    });
+    expect(yoy.isToolError).toBe(true);
+    expect(String(yoy.error)).toContain("previous period");
+    expect(sent).toHaveLength(2);
+  });
+
+  it("queries a platform property by handle", async () => {
+    const sent: Call[] = [];
+    const h = await connect(CLIENT_ENV, {
+      sites: [
+        {
+          siteUrl: "sc-creator-profile:tiktok.com/user/xyz",
+          permissionLevel: "siteOwner",
+          platformProperty: { platform: "tiktok", handle: "xyz" },
+        },
+      ],
+      routes: [
+        on(
+          "POST",
+          "/webmasters/v3/sites/sc-creator-profile%3Atiktok.com%2Fuser%2Fxyz/searchAnalytics/query",
+          (c) => {
+            sent.push(c);
+            return jsonResponse({ rows: [{ clicks: 3, impressions: 30, ctr: 0.1, position: 2 }] });
+          },
+        ),
+      ],
+    });
+    const res = await h.call("gsc_query_search_analytics", { site: "@xyz" });
+    expect(res.isToolError).toBe(false);
+    expect(res.site).toBe("sc-creator-profile:tiktok.com/user/xyz");
+    expect(sent).toHaveLength(1);
+  });
+});

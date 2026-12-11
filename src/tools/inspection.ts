@@ -11,7 +11,7 @@ import type { GscClient } from "#/client/gsc";
 import { shapeInspection, type Rec } from "#/client/shape";
 import { urlInProperty, type Resolution } from "#/sites/resolve";
 import type { ToolContext } from "#/tools/index";
-import { errorFields, scopedToSite, siteArg } from "#/tools/util";
+import { assertHasUrls, errorFields, scopedToSite, siteArg } from "#/tools/util";
 
 export const INSPECT_PATH = "/v1/urlInspection/index:inspect";
 export const BATCH_CONCURRENCY = 3;
@@ -166,6 +166,7 @@ export const registerInspectionTools = (
     },
     async ({ site, url, language_code }) =>
       scopedToSite(client, site, async (resolved) => {
+        assertHasUrls(resolved, "URL Inspection");
         assertInProperty(url, resolved);
         const inspection = await inspect(client, resolved.siteUrl, url, language_code);
         if (!needsIndexing(inspection)) return { inspection };
@@ -210,6 +211,7 @@ export const registerInspectionTools = (
     },
     async ({ site, urls, language_code }) =>
       scopedToSite(client, site, async (resolved) => {
+        assertHasUrls(resolved, "URL Inspection");
         const unique = [...new Set(urls)];
         const results: Rec[] = Array.from({ length: unique.length });
         let quotaUsed = 0;

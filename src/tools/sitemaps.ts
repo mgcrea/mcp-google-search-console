@@ -4,7 +4,7 @@ import { z } from "zod";
 import { sitePath, type GscClient } from "#/client/gsc";
 import { shapeSitemap, type Rec } from "#/client/shape";
 import type { ToolContext } from "#/tools/index";
-import { confirmArg, scopedToSite, siteArg, sitemapUrlArg } from "#/tools/util";
+import { assertHasUrls, confirmArg, scopedToSite, siteArg, sitemapUrlArg } from "#/tools/util";
 
 const sitemapPath = (siteUrl: string, feedpath: string): string =>
   `${sitePath(siteUrl)}/sitemaps/${encodeURIComponent(feedpath)}`;
@@ -36,6 +36,7 @@ export const registerSitemapReadTools = (
     },
     async ({ site, sitemap_index }) =>
       scopedToSite(client, site, async (resolved) => {
+        assertHasUrls(resolved, "a sitemap");
         const res = await client.get<{ sitemap?: unknown[] }>(
           `${sitePath(resolved.siteUrl)}/sitemaps`,
           sitemap_index ? { sitemapIndex: sitemap_index } : undefined,
@@ -57,9 +58,12 @@ export const registerSitemapReadTools = (
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     async ({ site, sitemap_url }) =>
-      scopedToSite(client, site, async (resolved) => ({
-        sitemap: shapeSitemap(await client.get<Rec>(sitemapPath(resolved.siteUrl, sitemap_url))),
-      })),
+      scopedToSite(client, site, async (resolved) => {
+        assertHasUrls(resolved, "a sitemap");
+        return {
+          sitemap: shapeSitemap(await client.get<Rec>(sitemapPath(resolved.siteUrl, sitemap_url))),
+        };
+      }),
   );
 };
 
@@ -88,6 +92,7 @@ export const registerSitemapWriteTools = (
     },
     async ({ site, sitemap_url }) =>
       scopedToSite(client, site, async (resolved) => {
+        assertHasUrls(resolved, "a sitemap");
         await client.request("PUT", sitemapPath(resolved.siteUrl, sitemap_url));
         return {
           submitted: sitemap_url,
@@ -116,6 +121,7 @@ export const registerSitemapWriteTools = (
     },
     async ({ site, sitemap_url }) =>
       scopedToSite(client, site, async (resolved) => {
+        assertHasUrls(resolved, "a sitemap");
         await client.request("DELETE", sitemapPath(resolved.siteUrl, sitemap_url));
         return { deleted: sitemap_url };
       }),

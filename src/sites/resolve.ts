@@ -8,6 +8,11 @@
 //   scheme, host and path. http vs https, www vs bare, and the trailing slash
 //   each make a different property, and the API wants the string byte for byte.
 //
+// A third kind, the PLATFORM property (`sc-creator-profile:tiktok.com/user/xyz`),
+// is a creator's YouTube, Instagram, TikTok or X profile as it shows on Google
+// Search. It has search analytics but no URLs of its own, so URL Inspection and
+// sitemaps do not apply. sites.list tags it with `platformProperty`.
+//
 // A model naturally writes "example.com" or "https://example.com", neither of
 // which is a property id. So every tool resolves its `site` against the
 // property list (sites.list) here, in one place, and every response says which
@@ -23,9 +28,16 @@ export type PermissionLevel =
   | "siteUnverifiedUser"
   | (string & {});
 
-export type SiteEntry = { siteUrl: string; permissionLevel: PermissionLevel };
+/** Set by sites.list on platform properties only. `platform` is lower case: youtube, instagram, tiktok, x. */
+export type PlatformProperty = { platform?: string; handle?: string };
 
-export type SiteKind = "domain" | "url-prefix";
+export type SiteEntry = {
+  siteUrl: string;
+  permissionLevel: PermissionLevel;
+  platformProperty?: PlatformProperty;
+};
+
+export type SiteKind = "domain" | "url-prefix" | "platform";
 
 export type Resolution = {
   siteUrl: string;
@@ -36,9 +48,17 @@ export type Resolution = {
 };
 
 const DOMAIN_PREFIX = "sc-domain:";
+const PLATFORM_PREFIX = "sc-creator-profile:";
 
 export const siteKind = (siteUrl: string): SiteKind =>
-  siteUrl.startsWith(DOMAIN_PREFIX) ? "domain" : "url-prefix";
+  siteUrl.startsWith(DOMAIN_PREFIX)
+    ? "domain"
+    : siteUrl.startsWith(PLATFORM_PREFIX)
+      ? "platform"
+      : "url-prefix";
+
+/** A handle compared without its @ and case: "@MgCrea" and "mgcrea" are one handle. */
+const handleKey = (handle: string): string => handle.trim().replace(/^@/, "").toLowerCase();
 
 /** `host` keeps a non-default port (it is part of a URL-prefix property); `hostname` does not. */
 type ParsedPrefix = { scheme: string; host: string; hostname: string; path: string };
@@ -126,6 +146,9 @@ const notFound = (input: string, sites: SiteEntry[], hint?: string): Preconditio
  *    caller who typed a scheme chose a URL-prefix property, and silently
  *    reading the whole domain instead would change what the numbers mean. The
  *    error names the domain property, if one covers it, instead.
+ * 3b. `sc-creator-profile:...`: a platform property, case-insensitively.
+ * 3c. `@handle`: the platform property with that handle; an error lists
+ *    them when several platforms share it.
  * 4. A bare host:
  *    a. the domain property for exactly that host (preferred over URL-prefix
  *       ones, which it is a superset of — the response says so);
@@ -154,6 +177,41 @@ export const resolveSite = (input: string, sites: SiteEntry[]): Resolution => {
     const hit = domains.find((d) => domainOf(d.siteUrl) === wanted);
     if (hit) return choose(hit, `"${input}" resolved to the domain property ${hit.siteUrl}.`);
     throw notFound(input, sites);
+  }
+
+  // 3b. A platform property id with different case or a stray trailing slash.
+  if (raw.toLowerCase().startsWith(PLATFORM_PREFIX)) {
+    const wanted = raw.replace(/\/+$/, "").toLowerCase();
+    const hit = sites.find(
+      (s) => siteKind(s.siteUrl) === "platform" && s.siteUrl.toLowerCase() === wanted,
+    );
+    if (hit) return choose(hit, `"${input}" resolved to the platform property ${hit.siteUrl}.`);
+    throw notFound(input, sites);
+  }
+
+  // 3c. A profile handle.
+  if (raw.startsWith("@")) {
+    const wanted = handleKey(raw);
+    const hits = sites.filter(
+      (s) =>
+        siteKind(s.siteUrl) === "platform" &&
+        s.platformProperty?.handle !== undefined &&
+        handleKey(s.platformProperty.handle) === wanted,
+    );
+    const [hit, ...others] = hits;
+    if (hit && others.length === 0) {
+      return choose(
+        hit,
+        `"${input}" resolved to the ${hit.platformProperty?.platform ?? "platform"} property ${hit.siteUrl}.`,
+      );
+    }
+    if (hit) {
+      throw new PreconditionError(
+        `The handle "${input}" names ${hits.length} platform properties: ${hits.map((s) => s.siteUrl).join(", ")}.`,
+        { remedy: "Pass the one you mean by its exact site_url (gsc_list_sites lists them)." },
+      );
+    }
+    throw notFound(input, sites, "No platform property has this handle.");
   }
 
   // 3. A URL with a scheme: URL-prefix only.
@@ -264,6 +322,7 @@ export const urlInProperty = (url: string, siteUrl: string): boolean => {
     return false;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (siteKind(siteUrl) === "platform") return false;
   if (siteKind(siteUrl) === "domain") return domainCovers(domainOf(siteUrl), parsed.hostname);
   const prefix = parsePrefix(siteUrl);
   if (!prefix) return false;

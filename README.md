@@ -14,7 +14,9 @@ when writes are off: those tools are never registered, so an agent cannot call t
   `https://example.com/` or `sc-domain:example.com`, and resolves it against the properties the
   account can see. A bare domain prefers the domain property; every response says which
   property was read (`site`) and, when it was not the exact id you passed, why
-  (`resolved_site`). An unknown property fails with the list of accessible ones.
+  (`resolved_site`). An unknown property fails with the list of accessible ones. Platform
+  properties (a YouTube, Instagram, TikTok or X profile, `sc-creator-profile:...`) resolve by
+  their id or their handle (`@xyz`).
 - **The account is always visible.** The Google account that signed in decides which
   properties exist. Every response carries `account` (its email), and so do
   `gsc_auth_status` and the startup banner.
@@ -22,6 +24,8 @@ when writes are off: those tools are never registered, so an agent cannot call t
   instead of positional `keys`, with ratios rounded, `returned_totals` (of the returned rows only), the request
   echoed, and `next_start_row` for paging. Dates default to the 28 days ending 3 days ago in
   Pacific time, Search Console's own day boundary.
+- **Generative AI performance.** `scope: "generativeAi"` narrows search analytics and period
+  comparisons to AI Overviews, AI Mode and Discover's AI features.
 - **"What dropped?" in one call.** `gsc_compare_periods` runs both periods and joins them by
   key: top gainers, losers, new and lost queries or pages, and each period's `returned_totals`.
   It fetches 1,000 rows per period by default (`depth`, up to 5,000).
@@ -131,7 +135,7 @@ Search Analytics data lags 2-3 days and is kept for 16 months. Hourly data (`hou
 | `gsc_auth_status`            | Configured? Signed in? Which account, how many properties, setup steps     | no     |
 | `gsc_auth_login`             | Google consent in the browser, then stores the refresh token               | no     |
 | `gsc_auth_logout`            | Revokes the token at Google and deletes it locally                         | no     |
-| `gsc_list_sites`             | Properties the account can see: `site_url`, kind, permission level         | no     |
+| `gsc_list_sites`             | Properties the account can see: `site_url`, kind, permission, platform     | no     |
 | `gsc_query_search_analytics` | Clicks/impressions/CTR/position by date, hour, query, page, country, ...   | no     |
 | `gsc_compare_periods`        | Two periods joined by one dimension: gainers, losers, new, lost            | no     |
 | `gsc_inspect_url`            | Index status, canonicals, crawl and rich results for one URL               | no     |
@@ -156,6 +160,11 @@ login, so `gsc_auth_login` can complete without a restart.
 - `returned_totals` are the sum of the returned rows, not the property's totals: query-grouped rows omit
   anonymized queries, and rows are capped by `row_limit`.
 - `discover` and `googleNews` have no `query` dimension and no position.
+- `scope: "generativeAi"` works with `web`, `webMultimodal` and `discover`, has no position and
+  no `query` dimension or filter, and has data from 2026-05-18 on. A range ending before that is
+  refused; one starting before it gets a note, since those days count as zero.
+- A platform property has search analytics only: URL Inspection and the sitemap tools refuse it.
+  Platform properties cannot be added or removed through the API.
 - The sitemap `indexed` count is deprecated by Google and always 0, so it is not returned. Use
   `gsc_inspect_url` for a page's index status.
 - URL Inspection reports Google's indexed view, not a live test.

@@ -193,3 +193,96 @@ describe("the property list cache", () => {
     expect(lists).toBe(2);
   });
 });
+
+const TIKTOK: SiteEntry = {
+  siteUrl: "sc-creator-profile:tiktok.com/user/xyz",
+  permissionLevel: "siteOwner",
+  platformProperty: { platform: "tiktok", handle: "xyz" },
+};
+const YOUTUBE: SiteEntry = {
+  siteUrl: "sc-creator-profile:youtube.com/@mgcrea",
+  permissionLevel: "siteOwner",
+  platformProperty: { platform: "youtube", handle: "@mgcrea" },
+};
+const INSTAGRAM: SiteEntry = {
+  siteUrl: "sc-creator-profile:instagram.com/mgcrea",
+  permissionLevel: "siteFullUser",
+  platformProperty: { platform: "instagram", handle: "mgcrea" },
+};
+const WITH_PLATFORMS = [...SITES, TIKTOK, YOUTUBE, INSTAGRAM];
+
+describe("platform properties", () => {
+  it("takes a platform property id verbatim, or with another case and a trailing slash", () => {
+    expect(resolveSite(TIKTOK.siteUrl, WITH_PLATFORMS)).toEqual({
+      siteUrl: TIKTOK.siteUrl,
+      permissionLevel: "siteOwner",
+      kind: "platform",
+    });
+    const r = resolveSite("SC-CREATOR-PROFILE:TikTok.com/user/xyz/", WITH_PLATFORMS);
+    expect(r.siteUrl).toBe(TIKTOK.siteUrl);
+    expect(r.note).toContain("platform property");
+  });
+
+  it("resolves a handle, with or without the @ the platform reports", () => {
+    const r = resolveSite("@XYZ", WITH_PLATFORMS);
+    expect(r.siteUrl).toBe(TIKTOK.siteUrl);
+    expect(r.note).toContain("tiktok");
+  });
+
+  it("refuses a handle shared by several platforms, naming them", () => {
+    const err = thrown(() => resolveSite("@mgcrea", WITH_PLATFORMS));
+    expect(err.message).toContain(YOUTUBE.siteUrl);
+    expect(err.message).toContain(INSTAGRAM.siteUrl);
+  });
+
+  it("fails an unknown handle or platform id with the accessible list", () => {
+    expect(thrown(() => resolveSite("@nobody", WITH_PLATFORMS)).message).toContain("handle");
+    expect(
+      thrown(() => resolveSite("sc-creator-profile:x.com/nobody", WITH_PLATFORMS)),
+    ).toBeInstanceOf(PreconditionError);
+  });
+
+  it("never matches a platform property for a bare host or URL", () => {
+    expect(thrown(() => resolveSite("tiktok.com", [TIKTOK]))).toBeInstanceOf(PreconditionError);
+    expect(thrown(() => resolveSite("https://tiktok.com/user/xyz", [TIKTOK]))).toBeInstanceOf(
+      PreconditionError,
+    );
+  });
+
+  it("holds no URLs", () => {
+    expect(urlInProperty("https://tiktok.com/user/xyz", TIKTOK.siteUrl)).toBe(false);
+  });
+
+  it("lists platform properties with their kind, platform and handle", async () => {
+    const h = await connect(CLIENT_ENV, { sites: WITH_PLATFORMS });
+    const res = await h.call("gsc_list_sites");
+    const sites = res.sites as Record<string, unknown>[];
+    expect(sites.find((s) => s.site_url === TIKTOK.siteUrl)).toEqual({
+      site_url: TIKTOK.siteUrl,
+      kind: "platform",
+      permission_level: "siteOwner",
+      platform: "tiktok",
+      handle: "xyz",
+    });
+    const domain = sites.find((s) => s.site_url === "sc-domain:example.com");
+    expect(domain).toEqual({
+      site_url: "sc-domain:example.com",
+      kind: "domain",
+      permission_level: "siteOwner",
+    });
+  });
+
+  it("refuses URL Inspection and sitemaps before spending a request", async () => {
+    const h = await connect(CLIENT_ENV, { sites: WITH_PLATFORMS });
+    const inspect = await h.call("gsc_inspect_url", {
+      site: "@xyz",
+      url: "https://tiktok.com/user/xyz",
+    });
+    expect(inspect.isToolError).toBe(true);
+    expect(String(inspect.error)).toContain("platform property");
+    expect(String(inspect.remedy)).toContain("gsc_query_search_analytics");
+    const sitemaps = await h.call("gsc_list_sitemaps", { site: TIKTOK.siteUrl });
+    expect(sitemaps.isToolError).toBe(true);
+    expect(h.apiCalls()).toHaveLength(0);
+  });
+});

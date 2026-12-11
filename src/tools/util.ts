@@ -95,6 +95,23 @@ export const scopedToSite = <T extends Record<string, unknown>>(
     };
   });
 
+/**
+ * Refuse a platform property (a YouTube, Instagram, TikTok or X profile) where
+ * the call needs the property to own URLs: URL Inspection and sitemaps.
+ */
+export const assertHasUrls = (resolved: Resolution, what: string): void => {
+  if (resolved.kind !== "platform") return;
+  throw new PreconditionError(
+    `${resolved.siteUrl} is a platform property (a profile on YouTube, Instagram, TikTok or X), ` +
+      `which has no URLs of its own, so ${what} does not apply to it.`,
+    {
+      remedy:
+        "Platform properties have search analytics only (gsc_query_search_analytics, " +
+        "gsc_compare_periods). Pass a domain or URL-prefix property here.",
+    },
+  );
+};
+
 /** Like scopedToSite, for calls that name no property (list_sites, request). */
 export const scopedToAccount = <T extends Record<string, unknown>>(
   client: GscClient,
@@ -117,10 +134,12 @@ export const siteArg = z
   .min(1)
   .describe(
     'The Search Console property, e.g. "sc-domain:example.com" (a domain property: every protocol and ' +
-      'subdomain) or "https://www.example.com/" (a URL-prefix property: exactly that scheme, host and ' +
-      'path). A bare "example.com" or a URL without its trailing slash is resolved against the ' +
-      "properties this account can see, preferring the domain property; the response's `site` says " +
-      "which property was read. gsc_list_sites lists them.",
+      'subdomain), "https://www.example.com/" (a URL-prefix property: exactly that scheme, host and ' +
+      'path) or "sc-creator-profile:tiktok.com/user/xyz" (a platform property: a YouTube, Instagram, ' +
+      'TikTok or X profile, which can also be named by its handle, e.g. "@xyz"). A bare "example.com" ' +
+      "or a URL without its trailing slash is resolved against the properties this account can see, " +
+      "preferring the domain property; the response's `site` says which property was read. " +
+      "gsc_list_sites lists them.",
   );
 
 export const dateArg = (what: string) =>
@@ -171,6 +190,23 @@ export const typeArg = z
     "Which Google surface: web (default, Search's main results), image, video, news (the News tab in " +
       "Search), discover, googleNews (news.google.com and the News app), webMultimodal (Lens, Circle " +
       "to Search, image uploads). discover and googleNews have no query dimension and no position.",
+  );
+
+/** The first day Search Console has generative AI performance data for. */
+export const GENERATIVE_AI_START = "2026-05-18";
+
+/** The search types a generativeAi scope works with. */
+export const GENERATIVE_AI_TYPES: readonly string[] = ["web", "webMultimodal", "discover"];
+
+export const scopeArg = z
+  .enum(["overall", "generativeAi"])
+  .optional()
+  .describe(
+    "overall (Google's default): every appearance, generative AI features included. generativeAi: " +
+      "only appearances in generative AI features (AI Overviews and AI Mode in Search, the AI " +
+      `features in Discover), with data from ${GENERATIVE_AI_START} on. generativeAi works with ` +
+      "type web, webMultimodal or discover, has no position, and cannot be grouped or filtered by " +
+      "query. A period with no generative AI impressions returns no rows.",
   );
 
 export const filtersArg = z

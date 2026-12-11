@@ -12,6 +12,9 @@ import {
   dateArg,
   DIMENSIONS,
   filtersArg,
+  GENERATIVE_AI_START,
+  GENERATIVE_AI_TYPES,
+  scopeArg,
   scopedToSite,
   siteArg,
   typeArg,
@@ -29,6 +32,7 @@ type QueryInput = {
   filters?: Filter[] | undefined;
   aggregation?: string | undefined;
   data_state?: string | undefined;
+  scope?: string | undefined;
 };
 
 /**
@@ -42,6 +46,18 @@ export const validateQuery = (input: QueryInput): { dataState?: string; notes: s
     throw new PreconditionError("A dimension appears twice in `dimensions`.");
   }
   const filtered = new Set((input.filters ?? []).map((f) => f.dimension));
+  if (input.scope === "generativeAi") {
+    if (!GENERATIVE_AI_TYPES.includes(input.type)) {
+      throw new PreconditionError(
+        `scope "generativeAi" is not available for type "${input.type}": use web, webMultimodal or discover.`,
+      );
+    }
+    if (dims.has("query") || filtered.has("query")) {
+      throw new PreconditionError(
+        'scope "generativeAi" has no query-level data: group or filter by page, country, device or date instead.',
+      );
+    }
+  }
   const noQuery = input.type === "discover" || input.type === "googleNews";
   if (noQuery && (dims.has("query") || filtered.has("query"))) {
     throw new PreconditionError(
@@ -102,7 +118,36 @@ export const buildQueryBody = (
     rowLimit: input.rowLimit,
     startRow: input.startRow > 0 ? input.startRow : undefined,
     dataState: input.dataState,
+    scope: input.scope,
   });
+
+/**
+ * Generative AI data starts on GENERATIVE_AI_START. A period wholly before it
+ * can only come back empty, which reads as "no AI traffic"; one straddling it
+ * is half-empty, which reads as growth. Throws for the first, notes the second.
+ */
+export const checkGenerativeAiRange = (
+  scope: string | undefined,
+  range: DateRange,
+  label = "The range",
+): string[] => {
+  if (scope !== "generativeAi") return [];
+  if (range.end_date < GENERATIVE_AI_START) {
+    throw new PreconditionError(
+      `${label} (${range.start_date} to ${range.end_date}) ends before ${GENERATIVE_AI_START}, the first ` +
+        'day Search Console has generative AI data for, so scope "generativeAi" can only return nothing.',
+    );
+  }
+  return range.start_date < GENERATIVE_AI_START
+    ? [
+        `${label} starts before ${GENERATIVE_AI_START}, when generative AI data begins: the days before it ` +
+          "count as zero.",
+      ]
+    : [];
+};
+
+const EMPTY_GENERATIVE_AI_NOTE =
+  "No rows: this property had no generative AI impressions in the period for this type and filters.";
 
 type QueryResponse = {
   rows?: unknown[];
@@ -128,7 +173,9 @@ const QUERY_DESCRIPTION =
   "months; the default range is the 28 days ending 3 days ago. QUOTA: grouping or filtering by page " +
   "or query, and long ranges, are the expensive part of the 10-minute and daily load quotas — ask " +
   "for the dimensions you need, not all of them. The hour dimension needs data_state hourly_all (set " +
-  "for you) and covers only about the last 10 days, which is then the default range. To find what changed between two periods use " +
+  "for you) and covers only about the last 10 days, which is then the default range. scope " +
+  "generativeAi narrows it all to AI Overviews, AI Mode and Discover's AI features (clicks, " +
+  "impressions and CTR, no position). To find what changed between two periods use " +
   "gsc_compare_periods instead of two queries.";
 
 const metricArg = z
@@ -187,6 +234,7 @@ export const registerAnalyticsTools = (
             "final (Google's default): finalized data only. all: include the fresh, still-changing " +
               "last days. hourly_all: required by, and set automatically for, the hour dimension.",
           ),
+        scope: scopeArg,
         row_limit: z
           .number()
           .int()
@@ -212,6 +260,7 @@ export const registerAnalyticsTools = (
       scopedToSite(client, args.site, async (resolved) => {
         const { dataState, notes } = validateQuery(args);
         const { range, warnings } = resolveRange(args, ctx.now(), { dataState });
+        const scopeNotes = checkGenerativeAiRange(args.scope, range);
         const body = buildQueryBody(range, {
           ...args,
           rowLimit: args.row_limit,
@@ -221,13 +270,21 @@ export const registerAnalyticsTools = (
         const res = await runQuery(client, resolved.siteUrl, body);
         const rows = (res.rows ?? []).map((r) => shapeRow(r, args.dimensions));
         const metadata = res.metadata ?? {};
-        const allNotes = [...warnings, ...notes];
+        const allNotes = [
+          ...warnings,
+          ...notes,
+          ...scopeNotes,
+          ...(args.scope === "generativeAi" && rows.length === 0 && args.start_row === 0
+            ? [EMPTY_GENERATIVE_AI_NOTE]
+            : []),
+        ];
         return {
           request: compact({
             start_date: range.start_date,
             end_date: range.end_date,
             dimensions: args.dimensions,
             type: args.type,
+            scope: args.scope,
             data_state: dataState,
             aggregation: args.aggregation,
             filters: args.filters,
@@ -280,6 +337,7 @@ export const registerAnalyticsTools = (
             "the same dates a year earlier for a year-over-year view.",
         ),
         type: typeArg,
+        scope: scopeArg,
         filters: filtersArg,
         limit: z
           .number()
@@ -313,16 +371,25 @@ export const registerAnalyticsTools = (
           dimensions: [args.dimension] as Dimension[],
           type: args.type,
           filters: args.filters,
+          scope: args.scope,
         };
         validateQuery(base);
-        if (
-          args.metric === "position" &&
-          (args.type === "discover" || args.type === "googleNews")
-        ) {
-          throw new PreconditionError(
-            `type "${args.type}" has no position: rank by clicks, impressions or ctr instead.`,
-          );
+        if (args.metric === "position") {
+          if (args.type === "discover" || args.type === "googleNews") {
+            throw new PreconditionError(
+              `type "${args.type}" has no position: rank by clicks, impressions or ctr instead.`,
+            );
+          }
+          if (args.scope === "generativeAi") {
+            throw new PreconditionError(
+              'scope "generativeAi" has no position: rank by clicks, impressions or ctr instead.',
+            );
+          }
         }
+        const scopeNotes = [
+          ...checkGenerativeAiRange(args.scope, cur.range, "The current period"),
+          ...checkGenerativeAiRange(args.scope, prev.range, "The previous period"),
+        ];
         const fetchPeriod = async (range: DateRange) => {
           const res = await runQuery(
             client,
@@ -360,7 +427,7 @@ export const registerAnalyticsTools = (
           const { key, ...rest } = e;
           return { [dim]: key, ...rest };
         };
-        const notes = [...cur.warnings, ...prev.warnings];
+        const notes = [...cur.warnings, ...prev.warnings, ...scopeNotes];
         const truncated = {
           current: currentRows.length >= args.depth,
           previous: previousRows.length >= args.depth,
@@ -368,6 +435,7 @@ export const registerAnalyticsTools = (
         return {
           dimension: dim,
           metric: args.metric,
+          ...(args.scope ? { scope: args.scope } : {}),
           current_period: { ...cur.range, rows: currentRows.length, returned_totals: curTotals },
           previous_period: {
             ...prev.range,

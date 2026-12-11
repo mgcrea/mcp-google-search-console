@@ -20,7 +20,10 @@ export const registerSiteTools = (
         "(pass it as `site` to the other tools), `kind` and `permission_level`. A domain property " +
         "(sc-domain:example.com) covers every protocol and subdomain; a URL-prefix property " +
         "(https://www.example.com/) covers exactly that scheme, host and path, so http, https and www " +
-        "are separate properties with separate data. siteUnverifiedUser means listed but unreadable. " +
+        "are separate properties with separate data. A platform property " +
+        "(sc-creator-profile:tiktok.com/user/xyz) is a YouTube, Instagram, TikTok or X profile as it " +
+        "shows on Google Search, listed with its `platform` and `handle`: it has search analytics " +
+        "only. siteUnverifiedUser means listed but unreadable. " +
         "Always fetches fresh; costs one request.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, openWorldHint: true },
@@ -35,6 +38,8 @@ export const registerSiteTools = (
               site_url: s.siteUrl,
               kind: siteKind(s.siteUrl),
               permission_level: s.permissionLevel,
+              ...(s.platformProperty?.platform ? { platform: s.platformProperty.platform } : {}),
+              ...(s.platformProperty?.handle ? { handle: s.platformProperty.handle } : {}),
             }))
             .toSorted((a, b) => a.site_url.localeCompare(b.site_url)),
         };
